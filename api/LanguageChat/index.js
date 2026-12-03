@@ -1,6 +1,7 @@
 // LanguageChat - Spanish conversation practice
 // POST body: { action, userID, ... }
 // actions: start | continue | turn | pauseTime | end | save | discard | notes | list | delete | load | assess | voices | setVoice | speak
+//          stories: storyStart | storyList | storyLoad | storySave | storyDiscard | storyDelete
 const sql = require('mssql');
 const https = require('https');
 
@@ -127,10 +128,16 @@ function findingLine(e) {
 }
 
 // Tutor reply metadata stored with the turn. Highlight markers (**word**) never reach the spoken text.
-function storedMeta(s, out, meta) {
+function myWordIDs(s, out) {
   const valid = new Set(parseJson(s.WordsJson, []).map(w => w.id));
-  const myWords = [...new Set((out.my_words_in_reply || []).filter(id => valid.has(id)))];
-  return JSON.stringify({ speaker: meta.speaker, spoken: meta.spoken, myWords });
+  return [...new Set((out.my_words_in_reply || []).filter(id => valid.has(id)))];
+}
+function storedMeta(s, out, meta) {
+  return JSON.stringify({ speaker: meta.speaker, spoken: meta.spoken, myWords: myWordIDs(s, out) });
+}
+// The session's words with their TRANSLATION(S), so the chat can show them on hover
+function sessionWords(s) {
+  return parseJson(s.WordsJson, []).map(w => ({ id: w.id, word: w.word, translation: w.translation || '' }));
 }
 
 // Messages for the chat screen ('resume' turns are internal markers and are not shown).
@@ -140,7 +147,7 @@ function visibleMessages(turns, findings) {
   return turns.filter(t => t.TurnType !== 'resume').map(t => {
     if (t.Role === 'U') return { role: 'U', text: t.Content, findings: byTurn[t.LangTurnID] || [] };
     const m = parseJson(t.MetaJson, {});
-    return { role: 'A', text: t.Content, type: t.TurnType, speaker: m.speaker || null, spoken: m.spoken || '' };
+    return { role: 'A', text: t.Content, type: t.TurnType, speaker: m.speaker || null, spoken: m.spoken || '', myWords: m.myWords || [] };
   });
 }
 
@@ -575,7 +582,8 @@ Weakest categories recently: ${cr.recordset.map(r => r.Category).join(', ') || '
   return {
     sessionID: session.LangSessionID, aiName: session.AIName, aiRole: session.AIRole, focusGrammar: session.FocusGrammar,
     sessionType: session.SessionType, title: reviewOf ? `Review: ${reviewOf.Title || 'conversation'}` : b.personalReview ? 'Personal Review' : '',
-    minutes, voices, messages: [{ role: 'A', text: open.reply, type: openType, speaker: openMeta.speaker, spoken: openMeta.spoken }]
+    minutes, voices, words: sessionWords(session),
+    messages: [{ role: 'A', text: open.reply, type: openType, speaker: openMeta.speaker, spoken: openMeta.spoken, myWords: myWordIDs(session, open) }]
   };
 }
 
@@ -618,7 +626,7 @@ async function continueSession(pool, b) {
   const turns2 = await loadTurns(pool, s.LangSessionID);
   return {
     sessionID: s2.LangSessionID, aiName: s2.AIName, aiRole: s2.AIRole, focusGrammar: s2.FocusGrammar,
-    sessionType: s2.SessionType, title: s2.Title || '', minutes, voices, messages: visibleMessages(turns2, findings)
+    sessionType: s2.SessionType, title: s2.Title || '', minutes, voices, words: sessionWords(s2), messages: visibleMessages(turns2, findings)
   };
 }
 
@@ -726,7 +734,7 @@ async function takeTurn(pool, b) {
 
   return {
     reply: out.reply, turnType: aiType, askRetry: !!out.ask_retry,
-    speaker: aiMeta.speaker, spoken: aiMeta.spoken, voices,
+    speaker: aiMeta.speaker, spoken: aiMeta.spoken, voices, myWords: myWordIDs(s, out),
     findings: saved.map(fmtFinding),
     disputed: out.disputed_findings || [],
     minutesLeft: Math.max(0, minutesLeft)
@@ -1175,6 +1183,183 @@ Give a best-estimate CEFR level, sub-skill estimates for what written chat can s
   return Object.assign(out, { sessions: sess.length, date: new Date() });
 }
 
+// ---------- stories ----------
+// A short Spanish story for vocabulary study. Noel's words are marked in the text as {{form used|wordID}}.
+// Words from: active = not mastered and not flagged, flagged = flagged and not mastered, both = every word not yet mastered.
+async function pickStoryWords(pool, userID, languageID, from, length) {
+  const n = Math.max(8, Math.min(25, Math.round(length / 15)));
+  const r = await pool.request().input('U', sql.Int, userID).input('L', sql.Int, languageID).input('F', sql.NVarChar(10), from)
+    .query(`SELECT TOP ${n} w.UserLanguageWordsID, w.WordsName, w.WordsTranslation, w.Flag
+            FROM UserLanguageWords w
+            WHERE w.UserID = @U AND w.LanguageID = @L AND w.DateMastered IS NULL
+              AND (@F = 'both' OR (@F = 'flagged' AND w.Flag = 1) OR (@F = 'active' AND ISNULL(w.Flag, 0) = 0))
+            ORDER BY CASE WHEN w.Flag = 1 THEN 0 ELSE 1 END, NEWID()`);
+  return r.recordset.map(w => ({ id: w.UserLanguageWordsID, word: w.WordsName, translation: w.WordsTranslation || '', flagged: !!w.Flag }));
+}
+
+const STORY_TOOL = {
+  name: 'write_story',
+  description: 'Return the finished story.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      title: { type: 'string', description: 'Short Spanish title.' },
+      story: { type: 'string', description: 'The story in Spanish, paragraphs separated by a blank line, with Noel\'s words marked as {{form used|id}}.' }
+    },
+    required: ['title', 'story']
+  }
+};
+
+// Claude call that may use web search (for subjects about recent events) before writing the story
+async function storyClaude(system, userMsg, useSearch) {
+  const tools = useSearch ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: 4 }, STORY_TOOL] : [STORY_TOOL];
+  const messages = [{ role: 'user', content: userMsg }];
+  const sources = [];
+  for (let i = 0; i < 6; i++) {
+    const resp = await callClaude({ model: MODEL, max_tokens: 8000, system, messages, tools, tool_choice: { type: 'auto' } });
+    for (const c of (resp.content || [])) {
+      if (c.type === 'web_search_tool_result' && Array.isArray(c.content)) {
+        c.content.forEach(x => { if (x.url && sources.length < 6 && !sources.some(y => y.url === x.url)) sources.push({ url: x.url, title: x.title || x.url }); });
+      }
+    }
+    const block = (resp.content || []).find(c => c.type === 'tool_use' && c.name === STORY_TOOL.name);
+    if (block) return { out: block.input, sources };
+    messages.push({ role: 'assistant', content: resp.content });
+    if (resp.stop_reason === 'pause_turn') continue;   // long web search: let it carry on
+    messages.push({ role: 'user', content: 'Now call the write_story tool with the finished story.' });
+  }
+  throw new Error('The story could not be written. Please try again.');
+}
+
+// Keeps markers only for real story words; returns the words actually used
+function storyMarkers(text, words) {
+  const byID = new Map(words.map(w => [w.id, w]));
+  const used = new Set();
+  const clean = String(text || '').replace(/\*\*/g, '').replace(/\{\{([^{}|]+)\|\s*(\d+)\s*\}\}/g, (m, form, id) => {
+    id = parseInt(id);
+    if (!byID.has(id)) return form;
+    used.add(id);
+    return `{{${form.trim()}|${id}}}`;
+  });
+  return { text: clean, used: words.filter(w => used.has(w.id)) };
+}
+function storyPlain(text) { return String(text || '').replace(/\{\{([^{}|]+)\|\d+\}\}/g, '$1'); }
+
+// Story words with their current TRANSLATION(S) and whether they're mastered now
+async function storyWordsNow(pool, userID, ids) {
+  if (!ids.length) return [];
+  const r = await pool.request().input('U', sql.Int, userID)
+    .query(`SELECT UserLanguageWordsID, WordsName, WordsTranslation, DateMastered FROM UserLanguageWords
+            WHERE UserID = @U AND UserLanguageWordsID IN (${ids.map(Number).filter(n => n > 0).join(',') || 0})`);
+  return r.recordset.map(w => ({ id: w.UserLanguageWordsID, word: w.WordsName, translation: w.WordsTranslation || '', mastered: !!w.DateMastered }));
+}
+
+function storyOut(row, words) {
+  return {
+    storyID: row.LangStoryID, title: row.Title, subject: row.Subject, level: row.Level, length: row.WordCount,
+    wordsFrom: row.WordsFrom, voiceCode: row.VoiceCode, text: row.StoryText, saved: !!row.IsSaved,
+    date: row.SavedDate || row.CreatedDate, sources: parseJson(row.SourcesJson, []), words,
+    actualWords: wordCount(storyPlain(row.StoryText))
+  };
+}
+
+async function storyStart(pool, b) {
+  const userID = parseInt(b.userID);
+  const languageID = parseInt(b.languageID) || 1;
+  const level = clampInt(b.level, 1, 10, 5);
+  const length = clampInt(b.length, 50, 1500, 200);
+  const from = ['active', 'flagged', 'both'].includes(b.wordsFrom) ? b.wordsFrom : 'active';
+  const subject = String(b.subject || '').trim().slice(0, 1000);
+  const voices = await activeVoices(pool);
+  const dflt = await userDefaultVoice(pool, userID, voices);
+  const voice = voices.find(v => v.VoiceCode === b.voiceCode) || voices.find(v => v.VoiceCode === dflt);
+  const words = await pickStoryWords(pool, userID, languageID, from, length);
+  const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'America/Chicago' });
+
+  const system = 'You write short stories in Spanish for Noel, an adult English speaker, to study vocabulary by reading and listening. Use Latin American Spanish (neutral) unless the subject is set in Spain. Write natural, engaging Spanish at the requested level.';
+  const msg =
+`Subject: ${subject ? `"${subject}"` : '(none given - choose an interesting subject yourself: everyday life, travel in Latin America, history, culture, nature, a little humour)'}
+Today is ${today}. If the subject is about recent or current events (news, elections, sports results, anything "yesterday" or "this week"), use web_search first and base the story on what you find, keeping the facts accurate. Otherwise do not search.
+Level ${level}/10: ${LEVEL_GUIDE[level]}
+Length: about ${length} words (stay within 10%).
+Noel's study words:
+${words.map(w => `  [${w.id}] ${w.word}${w.translation ? ' = ' + w.translation.replace(/\s*\n\s*/g, '; ') : ''}`).join('\n') || '  (none)'}
+Use as many of these words as fit the story naturally (aim for at least half of them), in any inflected form, but never force one that doesn't fit.
+MARKING: wrap every use of one of these words as {{form used|id}}, e.g. {{caminamos|12}}. Mark only these words. No other markup, no markdown, no English, no notes.
+Separate paragraphs with a blank line. Give the story a short Spanish title.`;
+
+  let res;
+  try {
+    res = await storyClaude(system, msg, !!subject);
+  } catch (e) {
+    if (!subject || !/web_search|tool/i.test(e.message)) throw e;
+    res = await storyClaude(system, msg.replace(/use web_search first and base the story on what you find/, 'write it from what you know'), false);   // web search not available on this API key
+  }
+  const { text, used } = storyMarkers(res.out.story, words);
+  const title = String(res.out.title || '').replace(/\{\{([^{}|]+)\|\d+\}\}/g, '$1').trim().slice(0, 200) || 'Historia';
+
+  const ins = await pool.request()
+    .input('U', sql.Int, userID).input('L', sql.Int, languageID)
+    .input('T', sql.NVarChar(200), title).input('Sub', sql.NVarChar(1000), subject || null)
+    .input('Lv', sql.TinyInt, level).input('N', sql.SmallInt, length).input('F', sql.NVarChar(10), from)
+    .input('V', sql.NVarChar(60), voice ? voice.VoiceCode : null)
+    .input('X', sql.NVarChar(sql.MAX), text)
+    .input('W', sql.NVarChar(sql.MAX), JSON.stringify(used.map(w => w.id)))
+    .input('Src', sql.NVarChar(sql.MAX), JSON.stringify(res.sources))
+    .query(`INSERT INTO LangStory (UserID, LanguageID, Title, Subject, Level, WordCount, WordsFrom, VoiceCode, StoryText, WordsJson, SourcesJson)
+            OUTPUT INSERTED.* VALUES (@U, @L, @T, @Sub, @Lv, @N, @F, @V, @X, @W, @Src)`);
+  if (voice) await saveDefaultVoice(pool, userID, voice.VoiceCode);
+  return storyOut(ins.recordset[0], used.map(w => ({ id: w.id, word: w.word, translation: w.translation, mastered: false })));
+}
+
+async function loadStory(pool, b) {
+  const r = await pool.request().input('S', sql.Int, parseInt(b.storyID)).input('U', sql.Int, parseInt(b.userID))
+    .query(`SELECT * FROM LangStory WHERE LangStoryID = @S AND UserID = @U`);
+  if (!r.recordset.length) throw new Error('Story not found');
+  return r.recordset[0];
+}
+
+async function storyList(pool, b) {
+  const r = await pool.request().input('U', sql.Int, parseInt(b.userID)).input('L', sql.Int, parseInt(b.languageID) || 1)
+    .query(`SELECT LangStoryID AS id, Title AS title, ISNULL(SavedDate, CreatedDate) AS date, Level AS level, WordCount AS length, VoiceCode AS voiceCode
+            FROM LangStory WHERE UserID = @U AND LanguageID = @L AND IsSaved = 1 ORDER BY ISNULL(SavedDate, CreatedDate) DESC`);
+  return { stories: r.recordset };
+}
+
+// Repeat: the same story. Words mastered since are no longer marked.
+async function storyLoad(pool, b) {
+  const row = await loadStory(pool, b);
+  return storyOut(row, await storyWordsNow(pool, row.UserID, parseJson(row.WordsJson, [])));
+}
+
+// Save: the story goes in the saved list; words Noel switched off are marked Mastered
+async function storySave(pool, b) {
+  const row = await loadStory(pool, b);
+  const ids = new Set(parseJson(row.WordsJson, []));
+  const known = (Array.isArray(b.masteredIDs) ? b.masteredIDs : []).map(Number).filter(id => ids.has(id));
+  if (known.length) {
+    await pool.request().input('U', sql.Int, row.UserID)
+      .query(`UPDATE UserLanguageWords SET DateMastered = GETDATE()
+              WHERE UserID = @U AND DateMastered IS NULL AND UserLanguageWordsID IN (${known.join(',')})`);
+  }
+  await pool.request().input('S', sql.Int, row.LangStoryID)
+    .query(`UPDATE LangStory SET IsSaved = 1, SavedDate = GETDATE() WHERE LangStoryID = @S`);
+  return { mastered: known.length };
+}
+
+// Close without saving: an unsaved story is thrown away (a saved one is kept)
+async function storyDiscard(pool, b) {
+  const row = await loadStory(pool, b);
+  if (!row.IsSaved) await pool.request().input('S', sql.Int, row.LangStoryID).query(`DELETE FROM LangStory WHERE LangStoryID = @S`);
+  return { success: true };
+}
+
+async function storyDelete(pool, b) {
+  const row = await loadStory(pool, b);
+  await pool.request().input('S', sql.Int, row.LangStoryID).query(`DELETE FROM LangStory WHERE LangStoryID = @S`);
+  return { success: true };
+}
+
 // ---------- entry ----------
 module.exports = async function (context, req) {
   try {
@@ -1198,6 +1383,12 @@ module.exports = async function (context, req) {
       case 'assess': result = await assessLevel(pool, b); break;
       case 'voices': result = await voicesAction(pool, b); break;
       case 'setVoice': result = await setVoice(pool, b); break;
+      case 'storyStart': result = await storyStart(pool, b); break;
+      case 'storyList': result = await storyList(pool, b); break;
+      case 'storyLoad': result = await storyLoad(pool, b); break;
+      case 'storySave': result = await storySave(pool, b); break;
+      case 'storyDiscard': result = await storyDiscard(pool, b); break;
+      case 'storyDelete': result = await storyDelete(pool, b); break;
       default: return respond(context, 400, { error: 'Unknown action' });
     }
     respond(context, 200, result);

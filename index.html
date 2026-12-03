@@ -321,6 +321,20 @@
     .conv-myword { background:#fff1b8; border-radius:3px; padding:0 2px; font-weight:600; }
     .conv-done { opacity:.35; }
     .conv-end-resolved { color:#2e8b57; }
+    /* ── Stories ── */
+    .story-from { display:flex; gap:16px; align-items:center; font-size:13px; }
+    .story-from label { display:inline-flex !important; align-items:center; gap:5px; font-weight:500 !important; color:var(--text) !important; margin:0 !important; cursor:pointer; }
+    .story-title { font-family:'Playfair Display',serif; font-size:20px; color:var(--text); margin:0; }
+    .story-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .story-text { font-size:16px; line-height:1.7; color:var(--text); background:#fbfdff; border:1px solid var(--border); border-radius:12px; padding:14px 18px; max-height:60vh; overflow-y:auto; }
+    .story-text p { margin:0 0 12px; }
+    .story-word { text-decoration:underline; text-decoration-color:var(--sky-deep); text-decoration-thickness:2px; text-underline-offset:3px; cursor:help; }
+    .story-word-off { text-decoration-color:#b8c8d8; text-decoration-style:dotted; }
+    .story-vocab { display:flex; flex-wrap:wrap; gap:6px; }
+    .story-vocab button { border:1.5px solid var(--sky-deep); background:#e6f1ff; color:var(--sky-deep); border-radius:16px; padding:4px 12px; font-size:13px; font-weight:600; cursor:pointer; }
+    .story-vocab button.story-known { background:#f1f1f1; border-color:#ccc; color:#999; text-decoration:line-through; }
+    .story-sources { font-size:12px; color:var(--text-muted); }
+    .story-sources a { color:var(--sky-deep); }
     .conv-log { max-height:60vh; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:6px 2px; }
     .conv-msg { max-width:80%; padding:9px 13px; border-radius:14px; font-size:14px; line-height:1.45; white-space:pre-wrap; }
     .conv-ai { align-self:flex-start; background:#eef5fc; border:1px solid var(--border); }
@@ -2527,6 +2541,7 @@ function renderLanguageNav(){
           <div class="lang-tab-bar">
             <div class="lang-tab" id="langtab-decks-${lang.LanguageID}" onclick="showLangFeature(${lang.LanguageID},'decks','${lang.LanguageNameEng}')">📚 My Decks</div>
             <div class="lang-tab" id="langtab-mw-${lang.LanguageID}" onclick="showLangFeature(${lang.LanguageID},'mywords','${lang.LanguageNameEng}')">📝 My Words</div>
+            <div class="lang-tab" id="langtab-story-${lang.LanguageID}" onclick="showLangFeature(${lang.LanguageID},'stories','${lang.LanguageNameEng}')">📜 Stories</div>
             <div class="lang-tab" id="langtab-conv-${lang.LanguageID}" onclick="showLangFeature(${lang.LanguageID},'conversation','${lang.LanguageNameEng}')">💬 Conversation</div>
             <div class="lang-tab" id="langtab-conj-${lang.LanguageID}" onclick="showLangFeature(${lang.LanguageID},'conjugation','${lang.LanguageNameEng}')">🔤 Conjugation</div>
           </div>
@@ -2540,7 +2555,7 @@ function renderLanguageNav(){
   async function showLangFeature(langID,feature,langName,autoLoadWordID=null,skipLoad=false){
     currentLangID=langID;currentLangName=langName;
     document.querySelectorAll('[id^="langtab-"]').forEach(t=>t.classList.remove('lang-tab-active'));
-    const tabMap={flashcards:`langtab-fc-${langID}`,conjugation:`langtab-conj-${langID}`,decks:`langtab-decks-${langID}`,mywords:`langtab-mw-${langID}`,conversation:`langtab-conv-${langID}`};
+    const tabMap={flashcards:`langtab-fc-${langID}`,conjugation:`langtab-conj-${langID}`,decks:`langtab-decks-${langID}`,mywords:`langtab-mw-${langID}`,conversation:`langtab-conv-${langID}`,stories:`langtab-story-${langID}`};
     const tabEl=document.getElementById(tabMap[feature]||`langtab-mw-${langID}`);
     if(tabEl)tabEl.classList.add('lang-tab-active');
     const panel=document.getElementById(`lang-feature-${langID}`);if(!panel)return;
@@ -2560,6 +2575,8 @@ function renderLanguageNav(){
         userDecks=Array.isArray(data)?data:[];
       }
       renderConversation(langID);
+    }else if(feature==='stories'){
+      renderStories(langID);
     }else if(feature==='decks'){
       const data=await apiGet('GetUserDecks',`&languageID=${langID}&status=all`);
       userDecks=Array.isArray(data)?data:[];
@@ -3580,7 +3597,19 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
   // Only in-character Spanish dialogue is voiced (never corrections, asides or warm-up items)
   function convSpokenText(m){return m.role==='A'?String(m.spoken||(['practice','retry','wrapup'].includes(m.type)?m.text:'')).replace(/\*\*/g,''):'';}
   // Tutor text: Noel's own words (marked **word** by the tutor) are highlighted
-  function convAiText(s){return convEsc(s).replace(/\*\*(.+?)\*\*/g,'<span class="conv-myword" title="One of your words">$1</span>');}
+  function convAiText(s,ids){return convEsc(s).replace(/\*\*(.+?)\*\*/g,(m,form)=>{const w=convWordFor(form,ids,conv.words);return `<span class="conv-myword" title="${convEsc(w?(w.translation||w.word):'One of your words')}">${form}</span>`;});}
+  // Which of Noel's words a highlighted form is (inflected forms match by their shared start)
+  function convNorm(s){return String(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/&[a-z]+;/g,'');}
+  function convWordFor(form,ids,words){
+    words=words||[];const pool=(ids&&ids.length)?words.filter(w=>ids.includes(w.id)):[];
+    const cand=pool.length?pool:words;const f=convNorm(form);let best=null,score=0;
+    cand.forEach(w=>convNorm(w.word).split(/[\s,;\/()]+/).filter(x=>x.length>1).forEach(part=>{
+      let k=0;while(k<part.length&&k<f.length&&part[k]===f[k])k++;
+      if(f.includes(part))k=Math.max(k,part.length);
+      if(k>score){score=k;best=w;}
+    }));
+    return score>=3?best:(pool.length===1?pool[0]:null);
+  }
   async function convSpeak(i){
     const m=conv.messages[i];const text=m&&convSpokenText(m);if(!text)return;
     const voice=convVoiceFor(m.speaker||conv.aiName);if(!voice)return;
@@ -3756,7 +3785,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     conv=Object.assign({langID,sessionID:r.sessionID,messages:r.messages||[],busy:false,mode:'chat',
           minutes:r.minutes,startedAt:Date.now(),beeped:false,aiName:r.aiName||'Raúl',aiRole:r.aiRole||'',
           focus:r.focusGrammar||'',title:r.title||'',sessionType:r.sessionType||'conversation',summary:null,notes:null,showNotes:false,timer:null,
-          voices:r.voices||{},voicePick:null,paused:false,pausedAt:null},extra||{});
+          voices:r.voices||{},voicePick:null,paused:false,pausedAt:null,words:r.words||[]},extra||{});
     renderConversation(langID);
     convSpeakLast();
   }
@@ -3869,8 +3898,8 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const msgs=conv.messages.map((m,i)=>m.role==='U'
       ? `<div class="conv-msg conv-user">${convEsc(m.text)}</div>${renderConvFindings(m.findings)}`
       : (m.type==='correction'||m.type==='aside')
-        ? `<div class="conv-msg conv-ai ${m.type==='aside'?'conv-aside':'conv-corr'}">${convAiText(m.text)}</div>`
-        : `<div class="conv-msg conv-ai"><span class="conv-name">${convEsc(m.speaker||conv.aiName)}:</span>${voiceCtl(m,i)} ${convAiText(m.text)}</div>`).join('');
+        ? `<div class="conv-msg conv-ai ${m.type==='aside'?'conv-aside':'conv-corr'}">${convAiText(m.text,m.myWords)}</div>`
+        : `<div class="conv-msg conv-ai"><span class="conv-name">${convEsc(m.speaker||conv.aiName)}:</span>${voiceCtl(m,i)} ${convAiText(m.text,m.myWords)}</div>`).join('');
     const heading=convEsc(conv.title||conv.aiRole||'Conversation');
     let bottom='';
     if(conv.mode==='chat'){
@@ -3940,7 +3969,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     userMsg.findings=r.findings||[];
     (r.disputed||[]).filter(d=>d.upheld).forEach(d=>conv.messages.forEach(m=>(m.findings||[]).forEach(f=>{if(f.id===d.id)f.voided=true;})));
     if(r.voices)conv.voices=r.voices;
-    conv.messages.push({role:'A',text:r.reply,type:r.turnType,speaker:r.speaker||null,spoken:r.spoken||''});
+    conv.messages.push({role:'A',text:r.reply,type:r.turnType,speaker:r.speaker||null,spoken:r.spoken||'',myWords:r.myWords||[]});
     renderConversation(conv.langID);
     convSpeakLast();
   }
@@ -4097,6 +4126,230 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const id=conv.langID;clearInterval(conv.timer);
     conv={langID:null,sessionID:null,messages:[]};
     renderConversation(id);
+  }
+
+  // ── STORIES ──
+  // A Spanish story built around My Words. Words are marked {{form|id}} in the text; hover shows TRANSLATION(S).
+  let story={langID:null,id:null},storySaved=[];
+
+  function renderStories(langID){
+    const panel=document.getElementById(`lang-feature-${langID}`);if(!panel)return;
+    if(story.id&&story.langID===langID){panel.innerHTML=renderStoryHTML();return;}
+    panel.innerHTML=renderStorySetupHTML(langID);
+    loadStorySaved(langID);
+    convLoadVoices().then(()=>{const el=document.getElementById('story-voice');if(el)el.innerHTML=convVoiceOptions(convDefaultVoice);});
+  }
+
+  function renderStorySetupHTML(langID){
+    let last={};try{last=JSON.parse(localStorage.getItem('dailyme_story_last')||'{}');}catch(e){}
+    const lvl=last.level||5,len=last.length||200;
+    const levelOpts=[1,2,3,4,5,6,7,8,9,10].map(n=>`<option value="${n}" ${n===lvl?'selected':''}>${n}</option>`).join('');
+    return `<div class="conv-setup">
+      <fieldset class="conv-box"><legend>Story</legend>
+        <label for="story-subject">Subject</label>
+        <textarea id="story-subject" class="form-input" rows="2" placeholder="e.g. A day at the market in Cusco, or: How did yesterday's election in Spain go? Leave blank and I'll choose."></textarea>
+        <div class="conv-saved-head">Saved stories</div>
+        <div id="story-saved-list" class="conv-hint">Loading…</div>
+      </fieldset>
+      <fieldset class="conv-box"><legend>Settings</legend>
+        <div class="conv-grid">
+          <div><label for="story-level">Level (1–10)</label><select id="story-level" class="form-select">${levelOpts}</select></div>
+          <div><label for="story-length">Length (words)</label><input id="story-length" type="number" class="form-input" min="50" max="1500" step="50" value="${len}" style="width:100%"></div>
+          <div><label>Words from</label><div class="story-from">
+            <label><input type="radio" name="story-from" value="active" checked> Active</label>
+            <label><input type="radio" name="story-from" value="flagged"> Flagged</label>
+            <label><input type="radio" name="story-from" value="both"> Both</label></div></div>
+          <div><label for="story-voice">Voice</label><select id="story-voice" class="form-select">${convVoiceOptions(convDefaultVoice)}</select></div>
+        </div>
+      </fieldset>
+      <div><button class="btn-primary" id="story-start-btn" onclick="beginStory(${langID})">Begin Story</button></div>
+      <div class="conv-hint">Your words are underlined in the story; hover over one to see its translation. At the bottom, click the words you know. When you save, those words are marked Mastered.</div>
+    </div>`;
+  }
+
+  async function loadStorySaved(langID){
+    const r=await apiPost('LanguageChat',{action:'storyList',userID:USER_ID,languageID:langID});
+    const el=document.getElementById('story-saved-list');if(!el)return;
+    if(!r||r.error){el.textContent='Could not load saved stories.';return;}
+    storySaved=Array.isArray(r.stories)?r.stories:[];
+    if(!storySaved.length){el.className='conv-hint';el.textContent='No saved stories yet.';return;}
+    el.className='conv-saved-list';
+    el.innerHTML=storySaved.map(s=>`<div class="conv-saved-row" onclick="repeatStory(${langID},${s.id})">
+        <div class="conv-saved-info"><div class="conv-saved-name">${convEsc(s.title||'Untitled')}</div>
+          <div class="conv-saved-meta">${convDate(s.date)} · Level ${s.level} · ${s.length} words</div></div>
+        <div class="conv-saved-btns">
+          <button class="btn-icon conv-sm" title="Repeat" onclick="event.stopPropagation();repeatStory(${langID},${s.id})">▶️</button>
+          <button class="btn-icon conv-sm" title="Delete" onclick="event.stopPropagation();deleteStory(${langID},${s.id})">🗑</button>
+        </div></div>`).join('');
+  }
+
+  async function beginStory(langID){
+    const level=parseInt(document.getElementById('story-level').value)||5;
+    let length=parseInt(document.getElementById('story-length').value)||200;
+    length=Math.min(1500,Math.max(50,length));
+    const wordsFrom=(document.querySelector('input[name="story-from"]:checked')||{}).value||'active';
+    const voiceCode=(document.getElementById('story-voice')||{}).value||null;
+    const subject=document.getElementById('story-subject').value.trim();
+    try{localStorage.setItem('dailyme_story_last',JSON.stringify({level,length}));}catch(e){}
+    const btn=document.getElementById('story-start-btn');btn.disabled=true;
+    btn.textContent=subject?'⏳ Writing your story… (up to a minute if it needs recent news)':'⏳ Writing your story…';
+    document.body.style.cursor='progress';
+    const r=await apiPost('LanguageChat',{action:'storyStart',userID:USER_ID,languageID:langID,subject,level,length,wordsFrom,voiceCode});
+    document.body.style.cursor='';
+    if(!r||r.error){convErr('Could not write the story',r);btn.disabled=false;btn.textContent='Begin Story';return;}
+    if(voiceCode)convDefaultVoice=voiceCode;
+    storyOpen(langID,r);
+  }
+
+  async function repeatStory(langID,id){
+    const r=await apiPost('LanguageChat',{action:'storyLoad',userID:USER_ID,storyID:id});
+    if(!r||r.error){convErr('Could not open the story',r);return;}
+    storyOpen(langID,r);
+  }
+
+  function storyOpen(langID,r){
+    storyStop();
+    story={langID,id:r.storyID,title:r.title,text:r.text||'',level:r.level,length:r.length,actualWords:r.actualWords,
+           voice:r.voiceCode||convDefaultVoice,saved:!!r.saved,words:r.words||[],sources:r.sources||[],
+           known:new Set(),askClose:false,busy:false,reading:false};
+    renderStories(langID);
+  }
+
+  function storyWord(id){return story.words.find(w=>w.id===id);}
+  // Words still being studied: in the story and not already Mastered
+  function storyStudyWords(){return story.words.filter(w=>!w.mastered);}
+
+  function storyTextHTML(){
+    const paras=String(story.text||'').split(/\n\s*\n/).map(p=>p.trim()).filter(Boolean);
+    return paras.map(p=>'<p>'+convEsc(p).replace(/\n/g,'<br>').replace(/\{\{([^{}|]+)\|(\d+)\}\}/g,(m,form,id)=>{
+      const w=storyWord(parseInt(id));
+      if(!w||w.mastered)return form;   // mastered words are not highlighted
+      return `<span class="story-word${story.known.has(w.id)?' story-word-off':''}" title="${convEsc(w.translation||w.word)}">${form}</span>`;
+    })+'</p>').join('');
+  }
+
+  function renderStoryHTML(){
+    const study=storyStudyWords();
+    const vocab=study.length
+      ? `<div class="story-vocab">${study.map(w=>`<button class="${story.known.has(w.id)?'story-known':''}" title="${convEsc(w.translation||'')}" onclick="toggleStoryWord(${w.id})">${convEsc(w.word)}</button>`).join('')}</div>
+         <div class="conv-hint">Click a word you know to switch it off; click again to switch it back on. Words switched off are marked Mastered when you save.</div>`
+      : '<div class="conv-hint">None of your words still being studied are in this story.</div>';
+    const sources=story.sources.length?`<div class="story-sources">Sources: ${story.sources.slice(0,5).map(s=>`<a href="${convEsc(s.url)}" target="_blank" rel="noopener">${convEsc(s.title)}</a>`).join(' · ')}</div>`:'';
+    const dis=story.busy?'disabled':'';
+    const buttons=story.askClose
+      ? `<span class="conv-ask">Save this story before closing?</span>
+         <button class="btn-primary" onclick="saveStory()" ${dis}>${story.busy?'⏳ Saving…':'💾 Save &amp; Close'}</button>
+         <button class="btn-secondary" onclick="closeStory(true)" ${dis}>Close without saving</button>
+         <button class="btn-secondary" onclick="story.askClose=false;renderStories(story.langID)" ${dis}>Back</button>`
+      : `<button class="btn-primary" onclick="saveStory()" ${dis}>${story.busy?'⏳ Saving…':'💾 Save &amp; Close'}</button>
+         <button class="btn-secondary" onclick="closeStory(false)" ${dis}>Close</button>`;
+    return `<div class="conv-chat">
+      <div class="conv-head">
+        <div><h2 class="story-title">${convEsc(story.title||'Historia')}</h2>
+          <div class="conv-saved-meta">Level ${story.level} · ${story.actualWords||story.length} words</div></div>
+        <div class="story-bar">
+          <select id="story-read-voice" class="conv-voice-sel" title="Voice" onchange="story.voice=this.value;storyStop()">${convVoiceOptions(story.voice)}</select>
+          <button class="btn-secondary" id="story-read-btn" onclick="readStory()">${story.reading?'⏹ Stop':'🔊 Read Story'}</button>
+        </div>
+      </div>
+      <div class="story-text" id="story-text">${storyTextHTML()}</div>
+      ${sources}
+      <h3 style="font-family:'Playfair Display',serif;font-size:16px;margin:4px 0 0">Vocabulary</h3>
+      ${vocab}
+      <div class="conv-foot">${buttons}</div>
+    </div>`;
+  }
+
+  function storyRerender(){
+    const el=document.getElementById('story-text');const top=el?el.scrollTop:0;
+    renderStories(story.langID);
+    const el2=document.getElementById('story-text');if(el2)el2.scrollTop=top;
+  }
+
+  function toggleStoryWord(id){
+    if(story.known.has(id))story.known.delete(id);else story.known.add(id);
+    storyRerender();
+  }
+
+  // ---- reading aloud: the story is split into pieces the speech service accepts, played one after another ----
+  function storyChunks(text){
+    const out=[];
+    String(text||'').replace(/\{\{([^{}|]+)\|\d+\}\}/g,'$1').split(/\n\s*\n/).map(p=>p.replace(/\s+/g,' ').trim()).filter(Boolean).forEach(p=>{
+      if(p.length<=1400){out.push(p);return;}
+      let cur='';
+      (p.match(/[^.!?…]+[.!?…»"”]*\s*/g)||[p]).forEach(s=>{if((cur+s).length>1400&&cur){out.push(cur.trim());cur='';}cur+=s;});
+      if(cur.trim())out.push(cur.trim());
+    });
+    return out;
+  }
+  async function storyAudio(voice,text){
+    const key=voice+'|'+text;
+    if(!convAudioCache[key]){
+      const r=await apiPost('LanguageChat',{action:'speak',userID:USER_ID,voiceCode:voice,text});
+      if(!r||r.error||!r.audio)throw new Error((r&&r.error)||'speech failed');
+      convAudioCache[key]='data:audio/mpeg;base64,'+r.audio;
+    }
+    return convAudioCache[key];
+  }
+  function storySetReadBtn(){const b=document.getElementById('story-read-btn');if(b)b.textContent=story.reading?'⏹ Stop':'🔊 Read Story';}
+  function storyStop(){
+    story.readToken=(story.readToken||0)+1;story.reading=false;
+    if(story.audio){try{story.audio.pause();}catch(e){}if(story.audioDone)story.audioDone();story.audio=null;}
+    storySetReadBtn();
+  }
+  async function readStory(){
+    if(story.reading){storyStop();return;}
+    const voice=story.voice||convDefaultVoice;if(!voice)return;
+    const chunks=storyChunks(story.text);if(!chunks.length)return;
+    story.reading=true;const tok=++story.readToken;storySetReadBtn();
+    try{
+      let next=storyAudio(voice,chunks[0]);
+      for(let i=0;i<chunks.length;i++){
+        const url=await next;
+        if(tok!==story.readToken)return;
+        if(i+1<chunks.length)next=storyAudio(voice,chunks[i+1]);
+        await new Promise(res=>{
+          const a=new Audio(url);story.audio=a;story.audioDone=res;
+          a.onended=res;a.onerror=res;a.play().catch(res);
+        });
+        if(tok!==story.readToken)return;
+      }
+    }catch(e){console.error('read story failed',e);alert('Could not read the story: '+e.message);}
+    if(tok===story.readToken){story.reading=false;story.audio=null;storySetReadBtn();}
+  }
+
+  async function saveStory(){
+    if(story.busy)return;
+    story.busy=true;storyRerender();
+    const r=await apiPost('LanguageChat',{action:'storySave',userID:USER_ID,storyID:story.id,masteredIDs:[...story.known]});
+    story.busy=false;
+    if(!r||r.error){convErr('Could not save the story',r);storyRerender();return;}
+    storyBackToSetup();
+  }
+
+  // Close: an unsaved story (or one with words switched off) asks first
+  async function closeStory(force){
+    if(story.busy)return;
+    if(!force&&(!story.saved||story.known.size)){story.askClose=true;storyRerender();return;}
+    if(!story.saved){
+      const r=await apiPost('LanguageChat',{action:'storyDiscard',userID:USER_ID,storyID:story.id});
+      if(!r||r.error)console.error('storyDiscard failed',r);
+    }
+    storyBackToSetup();
+  }
+
+  function storyBackToSetup(){
+    storyStop();
+    const id=story.langID;story={langID:null,id:null};
+    renderStories(id);
+  }
+
+  async function deleteStory(langID,id){
+    const s=storySaved.find(x=>x.id===id);
+    if(!confirm(`Delete "${(s&&s.title)||'this story'}" from your saved stories?`))return;
+    const r=await apiPost('LanguageChat',{action:'storyDelete',userID:USER_ID,storyID:id});
+    if(!r||r.error){convErr('Could not delete',r);return;}
+    loadStorySaved(langID);
   }
 
   function renderDecksHTML(langID,langName){
