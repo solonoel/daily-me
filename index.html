@@ -327,7 +327,8 @@
     .story-title { font-family:'Playfair Display',serif; font-size:20px; color:var(--text); margin:0; }
     .story-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .story-text { font-size:16px; line-height:1.7; color:var(--text); background:#fbfdff; border:1px solid var(--border); border-radius:12px; padding:14px 18px; max-height:60vh; overflow-y:auto; }
-    .story-text p { margin:0 0 12px; }
+    .story-text p { margin:0 0 7px; }
+    .story-speaker { font-weight:700; color:var(--sky-deep); }
     .story-word { text-decoration:underline; text-decoration-color:var(--sky-deep); text-decoration-thickness:2px; text-underline-offset:3px; cursor:help; }
     .story-word-off { text-decoration-color:#b8c8d8; text-decoration-style:dotted; }
     .story-vocab { display:flex; flex-wrap:wrap; gap:6px; }
@@ -3786,6 +3787,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
           minutes:r.minutes,startedAt:Date.now(),beeped:false,aiName:r.aiName||'Raúl',aiRole:r.aiRole||'',
           focus:r.focusGrammar||'',title:r.title||'',sessionType:r.sessionType||'conversation',summary:null,notes:null,showNotes:false,timer:null,
           voices:r.voices||{},voicePick:null,paused:false,pausedAt:null,words:r.words||[]},extra||{});
+    langViewPush('conv');
     renderConversation(langID);
     convSpeakLast();
   }
@@ -3844,6 +3846,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     conv={langID,sessionID:id,messages:[],busy:!r.notes,mode:'view',saved:true,title:r.title||'',date:r.date,
           aiName:r.aiName||'Raúl',aiRole:r.aiRole||'',focus:r.focusGrammar||'',sessionType:r.sessionType,
           summary:r.summary,notes:r.notes||null,showNotes:true,timer:null};
+    langViewPush('conv');
     renderConversation(langID);
     if(!r.notes){
       const n=await apiPost('LanguageChat',{action:'notes',userID:USER_ID,sessionID:id});
@@ -4122,7 +4125,53 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     setTimeout(()=>w.print(),300);
   }
 
-  function closeConversation(){
+  // Back arrow from a conversation: save it and return to the Conversation screen.
+  // In progress: End Session, then Save. Ended: Save. Notes view: just close. A new conversation with nothing typed is discarded.
+  async function convAutoSaveClose(){
+    if(conv.mode==='view'){closeConversation(true);return;}
+    const panel=document.getElementById(`lang-feature-${conv.langID}`);
+    const wait=msg=>{if(panel)panel.insertAdjacentHTML('afterbegin',`<div class="conv-busy">⏳ ${msg}</div>`);};
+    conv.busy=true;clearInterval(conv.timer);
+    if(convSpeech)try{convSpeech.pause();}catch(e){}
+    if(conv.mode==='chat'){
+      if(!conv.saved&&!conv.messages.some(m=>m.role==='U')){
+        await apiPost('LanguageChat',{action:'discard',userID:USER_ID,sessionID:conv.sessionID});
+        closeConversation(true);return;
+      }
+      wait('Saving your conversation…');
+      if(conv.paused)await convResume();
+      const e=await apiPost('LanguageChat',{action:'end',userID:USER_ID,sessionID:conv.sessionID});
+      if(!e||e.error){conv.busy=false;conv.mode='chat';renderConversation(conv.langID);convErr('Could not save the conversation',e);return;}
+    }else wait('Saving your conversation…');
+    const r=await apiPost('LanguageChat',{action:'save',userID:USER_ID,sessionID:conv.sessionID});
+    conv.busy=false;
+    if(!r||r.error){conv.mode='ended';renderConversation(conv.langID);convErr('Could not save the conversation',r);return;}
+    closeConversation(true);
+  }
+
+  // History steps for the Stories and Conversation screens
+  let langViewIgnorePop=false;
+  function langViewPush(kind){
+    if(history.state&&history.state.langView)history.replaceState(Object.assign({},history.state,{langView:kind}),'');
+    else history.pushState(Object.assign({},history.state||{},{langView:kind}),'');
+  }
+  // Leaving a story/conversation with its own button: drop its history step without other effects
+  function langViewPop(){
+    if(history.state&&history.state.langView){langViewIgnorePop=true;history.back();}
+  }
+  // Handles the back arrow while a story or conversation is open. Returns true if it did.
+  function langViewBack(){
+    const onLang=id=>document.getElementById(`screen-lang-${id}`)?.classList.contains('active');
+    if(story.id&&onLang(story.langID)&&document.getElementById('story-text')){saveStory(true);return true;}
+    if(conv.sessionID&&onLang(conv.langID)&&document.querySelector(`#lang-feature-${conv.langID} .conv-chat`)){
+      if(!conv.busy)convAutoSaveClose();
+      return true;
+    }
+    return false;
+  }
+
+  function closeConversation(fromBack){
+    if(fromBack!==true)langViewPop();
     const id=conv.langID;clearInterval(conv.timer);
     conv={langID:null,sessionID:null,messages:[]};
     renderConversation(id);
@@ -4211,7 +4260,8 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     storyStop();
     story={langID,id:r.storyID,title:r.title,text:r.text||'',level:r.level,length:r.length,actualWords:r.actualWords,
            voice:r.voiceCode||convDefaultVoice,saved:!!r.saved,words:r.words||[],sources:r.sources||[],
-           known:new Set(),askClose:false,busy:false,reading:false};
+           known:new Set(),busy:false,reading:false};
+    langViewPush('story');
     renderStories(langID);
   }
 
@@ -4221,7 +4271,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
 
   function storyTextHTML(){
     const paras=String(story.text||'').split(/\n\s*\n/).map(p=>p.trim()).filter(Boolean);
-    return paras.map(p=>'<p>'+convEsc(p).replace(/\n/g,'<br>').replace(/\{\{([^{}|]+)\|(\d+)\}\}/g,(m,form,id)=>{
+    return paras.map(p=>'<p>'+convEsc(p).replace(/\n/g,'<br>').replace(/^([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñü.]*(?: [A-Za-zÁÉÍÓÚÑáéíóúñü.]+){0,2}):\s(?=[A-ZÁÉÍÓÚÑ¿¡«"])/,'<span class="story-speaker">$1:</span> ').replace(/\{\{([^{}|]+)\|(\d+)\}\}/g,(m,form,id)=>{
       const w=storyWord(parseInt(id));
       if(!w||w.mastered)return form;   // mastered words are not highlighted
       return `<span class="story-word${story.known.has(w.id)?' story-word-off':''}" title="${convEsc(w.translation||w.word)}">${form}</span>`;
@@ -4232,17 +4282,10 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const study=storyStudyWords();
     const vocab=study.length
       ? `<div class="story-vocab">${study.map(w=>`<button class="${story.known.has(w.id)?'story-known':''}" title="${convEsc(w.translation||'')}" onclick="toggleStoryWord(${w.id})">${convEsc(w.word)}</button>`).join('')}</div>
-         <div class="conv-hint">Click a word you know to switch it off; click again to switch it back on. Words switched off are marked Mastered when you save.</div>`
+         <div class="conv-hint">Click a word you know to switch it off; click again to switch it back on. Words switched off are marked Mastered when you close the story.</div>`
       : '<div class="conv-hint">None of your words still being studied are in this story.</div>';
     const sources=story.sources.length?`<div class="story-sources">Sources: ${story.sources.slice(0,5).map(s=>`<a href="${convEsc(s.url)}" target="_blank" rel="noopener">${convEsc(s.title)}</a>`).join(' · ')}</div>`:'';
-    const dis=story.busy?'disabled':'';
-    const buttons=story.askClose
-      ? `<span class="conv-ask">Save this story before closing?</span>
-         <button class="btn-primary" onclick="saveStory()" ${dis}>${story.busy?'⏳ Saving…':'💾 Save &amp; Close'}</button>
-         <button class="btn-secondary" onclick="closeStory(true)" ${dis}>Close without saving</button>
-         <button class="btn-secondary" onclick="story.askClose=false;renderStories(story.langID)" ${dis}>Back</button>`
-      : `<button class="btn-primary" onclick="saveStory()" ${dis}>${story.busy?'⏳ Saving…':'💾 Save &amp; Close'}</button>
-         <button class="btn-secondary" onclick="closeStory(false)" ${dis}>Close</button>`;
+    const buttons=`<button class="btn-primary" onclick="saveStory()" ${story.busy?'disabled':''}>${story.busy?'⏳ Saving…':'Close'}</button>`;
     return `<div class="conv-chat">
       <div class="conv-head">
         <div><h2 class="story-title">${convEsc(story.title||'Historia')}</h2>
@@ -4318,29 +4361,21 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     if(tok===story.readToken){story.reading=false;story.audio=null;storySetReadBtn();}
   }
 
-  async function saveStory(){
-    if(story.busy)return;
-    story.busy=true;storyRerender();
-    const r=await apiPost('LanguageChat',{action:'storySave',userID:USER_ID,storyID:story.id,masteredIDs:[...story.known]});
+  // Close (or the browser's back arrow) always saves: switched-off words become Mastered, the chosen voice is kept
+  async function saveStory(fromBack){
+    if(story.busy||!story.id)return;
+    story.busy=true;storyStop();storyRerender();
+    const r=await apiPost('LanguageChat',{action:'storySave',userID:USER_ID,storyID:story.id,masteredIDs:[...story.known],voiceCode:story.voice||null});
     story.busy=false;
     if(!r||r.error){convErr('Could not save the story',r);storyRerender();return;}
-    storyBackToSetup();
+    if(story.voice)convDefaultVoice=story.voice;
+    storyBackToSetup(fromBack);
   }
 
-  // Close: an unsaved story (or one with words switched off) asks first
-  async function closeStory(force){
-    if(story.busy)return;
-    if(!force&&(!story.saved||story.known.size)){story.askClose=true;storyRerender();return;}
-    if(!story.saved){
-      const r=await apiPost('LanguageChat',{action:'storyDiscard',userID:USER_ID,storyID:story.id});
-      if(!r||r.error)console.error('storyDiscard failed',r);
-    }
-    storyBackToSetup();
-  }
-
-  function storyBackToSetup(){
+  function storyBackToSetup(fromBack){
     storyStop();
     const id=story.langID;story={langID:null,id:null};
+    if(!fromBack)langViewPop();
     renderStories(id);
   }
 
@@ -5636,6 +5671,8 @@ async function showSettingsSection(section,pushState=true){
   }
 
   window.addEventListener('popstate',(e)=>{
+    if(langViewIgnorePop){langViewIgnorePop=false;return;}
+    if(langViewBack())return;
     if(document.getElementById('investigate-modal')?.style.display!=='none'){closeInvestigateModal();return;}
     if(_editReturnFn){const fn=_editReturnFn;_editReturnFn=null;editingWordID=null;fn();return;}
     if(conjReturnFn&&_conjData){cancelConjugation();return;}

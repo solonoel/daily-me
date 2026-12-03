@@ -1286,7 +1286,9 @@ Noel's study words:
 ${words.map(w => `  [${w.id}] ${w.word}${w.translation ? ' = ' + w.translation.replace(/\s*\n\s*/g, '; ') : ''}`).join('\n') || '  (none)'}
 Use as many of these words as fit the story naturally (aim for at least half of them), in any inflected form, but never force one that doesn't fit.
 MARKING: wrap every use of one of these words as {{form used|id}}, e.g. {{caminamos|12}}. Mark only these words. No other markup, no markdown, no English, no notes.
-Separate paragraphs with a blank line. Give the story a short Spanish title.`;
+LAYOUT: write flowing prose in full paragraphs (several sentences each) and keep the number of paragraphs small. Separate paragraphs with a blank line.
+DIALOGUE: when a character speaks, start a new paragraph with the speaker's name and a colon, then the words spoken, e.g. "Lucía: ¿Cómo lo llamamos?". No dashes (—) or quotation marks for dialogue and no "dijo" tags. Keep a short exchange to a few lines, and put the narration around it in normal paragraphs.
+Give the story a short Spanish title.`;
 
   let res;
   try {
@@ -1306,8 +1308,8 @@ Separate paragraphs with a blank line. Give the story a short Spanish title.`;
     .input('X', sql.NVarChar(sql.MAX), text)
     .input('W', sql.NVarChar(sql.MAX), JSON.stringify(used.map(w => w.id)))
     .input('Src', sql.NVarChar(sql.MAX), JSON.stringify(res.sources))
-    .query(`INSERT INTO LangStory (UserID, LanguageID, Title, Subject, Level, WordCount, WordsFrom, VoiceCode, StoryText, WordsJson, SourcesJson)
-            OUTPUT INSERTED.* VALUES (@U, @L, @T, @Sub, @Lv, @N, @F, @V, @X, @W, @Src)`);
+    .query(`INSERT INTO LangStory (UserID, LanguageID, Title, Subject, Level, WordCount, WordsFrom, VoiceCode, StoryText, WordsJson, SourcesJson, IsSaved, SavedDate)
+            OUTPUT INSERTED.* VALUES (@U, @L, @T, @Sub, @Lv, @N, @F, @V, @X, @W, @Src, 1, GETDATE())`);
   if (voice) await saveDefaultVoice(pool, userID, voice.VoiceCode);
   return storyOut(ins.recordset[0], used.map(w => ({ id: w.id, word: w.word, translation: w.translation, mastered: false })));
 }
@@ -1332,9 +1334,15 @@ async function storyLoad(pool, b) {
   return storyOut(row, await storyWordsNow(pool, row.UserID, parseJson(row.WordsJson, [])));
 }
 
-// Save: the story goes in the saved list; words Noel switched off are marked Mastered
+// Close (always saves): words Noel switched off are marked Mastered, and the voice he picked is kept
 async function storySave(pool, b) {
   const row = await loadStory(pool, b);
+  const voice = b.voiceCode && (await activeVoices(pool)).find(v => v.VoiceCode === b.voiceCode);
+  if (voice) {
+    await pool.request().input('S', sql.Int, row.LangStoryID).input('V', sql.NVarChar(60), voice.VoiceCode)
+      .query(`UPDATE LangStory SET VoiceCode = @V WHERE LangStoryID = @S`);
+    await saveDefaultVoice(pool, row.UserID, voice.VoiceCode);
+  }
   const ids = new Set(parseJson(row.WordsJson, []));
   const known = (Array.isArray(b.masteredIDs) ? b.masteredIDs : []).map(Number).filter(id => ids.has(id));
   if (known.length) {
