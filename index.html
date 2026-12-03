@@ -317,6 +317,10 @@
     .conv-focus { font-size:11px; background:#e6f1ff; color:var(--sky-deep); border-radius:4px; padding:2px 6px; margin-left:6px; font-weight:600; }
     .conv-timer { font-size:13px; font-weight:600; color:var(--text-soft); }
     .conv-timer-up { color:#c0392b; }
+    .conv-timer-paused { color:#e8a020; }
+    .conv-myword { background:#fff1b8; border-radius:3px; padding:0 2px; font-weight:600; }
+    .conv-done { opacity:.35; }
+    .conv-end-resolved { color:#2e8b57; }
     .conv-log { max-height:60vh; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:6px 2px; }
     .conv-msg { max-width:80%; padding:9px 13px; border-radius:14px; font-size:14px; line-height:1.45; white-space:pre-wrap; }
     .conv-ai { align-self:flex-start; background:#eef5fc; border:1px solid var(--border); }
@@ -3574,7 +3578,9 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
   function convVoiceOptions(sel){return convVoiceList.map(v=>`<option value="${v.code}" ${v.code===sel?'selected':''}>${convEsc(v.label)}</option>`).join('');}
   function convVoiceFor(name){const v=conv.voices||{};return v[name]||v[conv.aiName]||convDefaultVoice;}
   // Only in-character Spanish dialogue is voiced (never corrections, asides or warm-up items)
-  function convSpokenText(m){return m.role==='A'?(m.spoken||(['practice','retry','wrapup'].includes(m.type)?m.text:'')):'';}
+  function convSpokenText(m){return m.role==='A'?String(m.spoken||(['practice','retry','wrapup'].includes(m.type)?m.text:'')).replace(/\*\*/g,''):'';}
+  // Tutor text: Noel's own words (marked **word** by the tutor) are highlighted
+  function convAiText(s){return convEsc(s).replace(/\*\*(.+?)\*\*/g,'<span class="conv-myword" title="One of your words">$1</span>');}
   async function convSpeak(i){
     const m=conv.messages[i];const text=m&&convSpokenText(m);if(!text)return;
     const voice=convVoiceFor(m.speaker||conv.aiName);if(!voice)return;
@@ -3693,9 +3699,9 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
         <div class="conv-saved-info"><div class="conv-saved-name">${convEsc(s.title||'Untitled')}</div>
           <div class="conv-saved-meta">${convDate(s.date)} · Level ${s.level}${s.actualMinutes!=null?` · ${s.actualMinutes} min`:''}${s.score!=null?` · Score ${s.score}`:''}</div></div>
         <div class="conv-saved-btns">
-          <button class="btn-icon conv-sm" title="Continue" onclick="event.stopPropagation();continueSavedConversation(${langID},${s.id})">▶️</button>
-          <button class="btn-icon conv-sm" title="Review" onclick="event.stopPropagation();reviewSavedConversation(${langID},${s.id})">✏️</button>
           <button class="btn-icon conv-sm" title="Session Notes" onclick="event.stopPropagation();viewSavedConversation(${langID},${s.id})">📖</button>
+          <button class="btn-icon conv-sm${s.openItems===0?' conv-done':''}" title="${s.openItems===0?'Review (nothing left to review)':`Review (${s.openItems} open)`}" onclick="event.stopPropagation();reviewSavedConversation(${langID},${s.id})">✏️</button>
+          <button class="btn-icon conv-sm" title="Continue" onclick="event.stopPropagation();continueSavedConversation(${langID},${s.id})">▶️</button>
           <button class="btn-icon conv-sm" title="Delete" onclick="event.stopPropagation();deleteSavedConversation(${langID},${s.id})">🗑</button>
         </div>
       </div>`).join('');
@@ -3721,7 +3727,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const list=document.getElementById('conv-saved-list');if(!list)return;
     list.querySelectorAll('button').forEach(b=>b.disabled=true);
     const start=document.getElementById('conv-start-btn');if(start)start.disabled=true;
-    const b=btnTitle&&list.querySelector(`.conv-sel button[title="${btnTitle}"]`);if(b)b.textContent='⏳';
+    const b=btnTitle&&list.querySelector(`.conv-sel button[title^="${btnTitle}"]`);if(b)b.textContent='⏳';
     let s=document.getElementById('conv-busy-msg');
     if(!s){s=document.createElement('div');s.id='conv-busy-msg';s.className='conv-busy';list.parentNode.insertBefore(s,list);}
     s.textContent='⏳ '+msg;
@@ -3750,7 +3756,7 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     conv=Object.assign({langID,sessionID:r.sessionID,messages:r.messages||[],busy:false,mode:'chat',
           minutes:r.minutes,startedAt:Date.now(),beeped:false,aiName:r.aiName||'Raúl',aiRole:r.aiRole||'',
           focus:r.focusGrammar||'',title:r.title||'',sessionType:r.sessionType||'conversation',summary:null,notes:null,showNotes:false,timer:null,
-          voices:r.voices||{},voicePick:null},extra||{});
+          voices:r.voices||{},voicePick:null,paused:false,pausedAt:null},extra||{});
     renderConversation(langID);
     convSpeakLast();
   }
@@ -3789,6 +3795,8 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
   }
 
   async function reviewSavedConversation(langID,id){
+    const sv=convSaved.find(x=>x.id===id);
+    if(sv&&sv.openItems===0){alert(`Nothing left to review in "${sv.title||'this conversation'}". Every item has been resolved.`);return;}
     convAudioInit();
     if(convSelID!==id)selectSavedConversation(langID,id);
     const st=convReadSettings();convRememberSettings(st);
@@ -3861,23 +3869,25 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const msgs=conv.messages.map((m,i)=>m.role==='U'
       ? `<div class="conv-msg conv-user">${convEsc(m.text)}</div>${renderConvFindings(m.findings)}`
       : (m.type==='correction'||m.type==='aside')
-        ? `<div class="conv-msg conv-ai ${m.type==='aside'?'conv-aside':'conv-corr'}">${convEsc(m.text)}</div>`
-        : `<div class="conv-msg conv-ai"><span class="conv-name">${convEsc(m.speaker||conv.aiName)}:</span>${voiceCtl(m,i)} ${convEsc(m.text)}</div>`).join('');
+        ? `<div class="conv-msg conv-ai ${m.type==='aside'?'conv-aside':'conv-corr'}">${convAiText(m.text)}</div>`
+        : `<div class="conv-msg conv-ai"><span class="conv-name">${convEsc(m.speaker||conv.aiName)}:</span>${voiceCtl(m,i)} ${convAiText(m.text)}</div>`).join('');
     const heading=convEsc(conv.title||conv.aiRole||'Conversation');
     let bottom='';
     if(conv.mode==='chat'){
+      const off=conv.busy||conv.paused;
       bottom=`<div class="conv-input">
-          <textarea id="conv-text" class="form-input" rows="2" placeholder="Escribe en español… (Enter to send, Shift+Enter for a new line)" onkeydown="convKey(event)" ${conv.busy?'disabled':''}></textarea>
-          <button class="btn-primary" onclick="sendConvMessage()" ${conv.busy?'disabled':''}>Send</button></div>
+          <textarea id="conv-text" class="form-input" rows="2" placeholder="${conv.paused?'Paused. Click Resume to carry on.':'Escribe en español… (Enter to send, Shift+Enter for a new line)'}" onkeydown="convKey(event)" ${off?'disabled':''}></textarea>
+          <button class="btn-primary" onclick="sendConvMessage()" ${off?'disabled':''}>Send</button></div>
         <div class="conv-foot"><span id="conv-timer" class="conv-timer"></span>
+          <button class="btn-secondary" onclick="toggleConvPause()" ${conv.busy?'disabled':''}>${conv.paused?'▶ Resume':'⏸ Pause'}</button>
           <button class="btn-secondary" onclick="endConversation()" ${conv.busy?'disabled':''}>End Session</button></div>`;
     }else if(conv.mode==='ended'){
       bottom=renderConvSummaryHTML(conv.askClose
         ? `<span class="conv-ask">Save this conversation before closing?</span>
-          <button class="btn-primary" id="conv-save-btn" onclick="saveAndCloseConversation()" ${conv.busy?'disabled':''}>💾 Save &amp; Close</button>
+          <button class="btn-primary" onclick="saveAndCloseConversation()" ${conv.busy?'disabled':''}>${conv.saving?'⏳ Saving…':'💾 Save &amp; Close'}</button>
           <button class="btn-secondary" onclick="closeConversation()" ${conv.busy?'disabled':''}>Close without saving</button>
           <button class="btn-secondary" onclick="conv.askClose=false;renderConversation(conv.langID)" ${conv.busy?'disabled':''}>Back</button>`
-        : `<button class="btn-primary" id="conv-save-btn" onclick="saveAndCloseConversation()" ${conv.busy?'disabled':''}>💾 Save &amp; Close</button>
+        : `<button class="btn-primary" onclick="saveAndCloseConversation()" ${conv.busy?'disabled':''}>${conv.saving?'⏳ Saving…':'💾 Save &amp; Close'}</button>
           <button class="btn-secondary" onclick="askCloseConversation()" ${conv.busy?'disabled':''}>Close</button>
           <button class="btn-secondary" onclick="cancelConversation()" ${conv.busy?'disabled':''}>Cancel</button>`);
     }
@@ -3903,18 +3913,20 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
       ${(s.tensesUsed||[]).length?`<div class="conv-end-line"><strong>Tenses used:</strong> ${convEsc(s.tensesUsed.join(', '))}</div>`:''}
       ${cats?`<div class="conv-end-line"><strong>Errors by type:</strong> ${cats}</div>`:''}
       ${s.withdrawnAfterDispute?`<div class="conv-end-line">${s.withdrawnAfterDispute} correction(s) withdrawn after you challenged them.</div>`:''}
+      ${s.resolved?`<div class="conv-end-line conv-end-resolved">✓ ${s.resolved} earlier item(s) resolved and removed from your notes and reviews.</div>`:''}
       <div class="conv-end-btns">
         <button class="btn-secondary" id="conv-notes-btn" onclick="showConvNotes()">${conv.notes&&conv.showNotes?'Hide study notes':'📖 Study notes'}</button>
         <div class="conv-end-right">${buttons}</div>
       </div>
-      ${conv.notes&&conv.showNotes?`<div class="conv-notes">${convMd(conv.notes)}</div>`:''}
+      ${conv.notes&&conv.showNotes?`<div class="conv-notes">${convMd(conv.notes)}</div>
+        ${conv.mode==='ended'?`<div class="conv-end-btns"><button class="btn-secondary" onclick="showConvNotes()">Hide study notes</button><div class="conv-end-right">${buttons}</div></div>`:''}`:''}
     </div>`;
   }
 
   function convKey(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendConvMessage();}}
 
   async function sendConvMessage(){
-    if(conv.busy||conv.mode!=='chat')return;
+    if(conv.busy||conv.paused||conv.mode!=='chat')return;
     const ta=document.getElementById('conv-text');const text=((ta&&ta.value)||'').trim();if(!text)return;
     const userMsg={role:'U',text,findings:[]};
     conv.messages.push(userMsg);conv.busy=true;renderConversation(conv.langID);
@@ -3938,18 +3950,39 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
     const tick=()=>{
       const el=document.getElementById('conv-timer');
       if(!el||conv.mode!=='chat'){clearInterval(conv.timer);return;}
-      const elapsed=Math.floor((Date.now()-conv.startedAt)/1000);
+      const elapsed=Math.floor(((conv.paused?conv.pausedAt:Date.now())-conv.startedAt)/1000);
       const left=Math.max(0,conv.minutes*60-elapsed);
       const mmss=n=>`${Math.floor(n/60)}:${String(n%60).padStart(2,'0')}`;
-      el.textContent=left>0?`⏱ ${mmss(left)} left`:`⏱ Time's up · ${mmss(elapsed)} in session`;
-      el.classList.toggle('conv-timer-up',left===0);
+      el.textContent=(conv.paused?'⏸ Paused · ':'⏱ ')+(left>0?`${mmss(left)} left`:`Time's up · ${mmss(elapsed)} in session`);
+      el.classList.toggle('conv-timer-up',left===0&&!conv.paused);
+      el.classList.toggle('conv-timer-paused',!!conv.paused);
       if(left===0&&!conv.beeped){conv.beeped=true;convBeep();}
     };
     tick();conv.timer=setInterval(tick,1000);
   }
 
+  // Pause stops the clock (here and on the server) and blocks sending until Resume
+  async function toggleConvPause(){
+    if(conv.busy||conv.mode!=='chat')return;
+    if(!conv.paused){
+      conv.paused=true;conv.pausedAt=Date.now();
+      if(convSpeech)try{convSpeech.pause();}catch(e){}
+      convRerenderKeepScroll();return;
+    }
+    await convResume();
+    convRerenderKeepScroll();
+  }
+  async function convResume(){
+    if(!conv.paused)return;
+    const ms=Date.now()-conv.pausedAt;
+    conv.startedAt+=ms;conv.paused=false;conv.pausedAt=null;
+    const r=await apiPost('LanguageChat',{action:'pauseTime',userID:USER_ID,sessionID:conv.sessionID,seconds:Math.round(ms/1000)});
+    if(!r||r.error)console.error('pauseTime failed',r);
+  }
+
   async function endConversation(){
     if(conv.busy||conv.mode!=='chat')return;
+    if(conv.paused)await convResume();
     conv.busy=true;renderConversation(conv.langID);
     const r=await apiPost('LanguageChat',{action:'end',userID:USER_ID,sessionID:conv.sessionID});
     conv.busy=false;
@@ -3986,10 +4019,9 @@ const leftCol=`<div style="display:flex;flex-direction:column;align-items:center
 
   async function saveAndCloseConversation(){
     if(conv.busy)return;
-    conv.busy=true;
-    const btn=document.getElementById('conv-save-btn');if(btn){btn.disabled=true;btn.textContent='⏳ Saving…';}
+    conv.busy=true;conv.saving=true;convRerenderKeepScroll();
     const r=await apiPost('LanguageChat',{action:'save',userID:USER_ID,sessionID:conv.sessionID});
-    conv.busy=false;
+    conv.busy=false;conv.saving=false;
     if(!r||r.error){convErr('Could not save',r);renderConversation(conv.langID);return;}
     closeConversation();
   }

@@ -1,6 +1,6 @@
 // LanguageChat - Spanish conversation practice
 // POST body: { action, userID, ... }
-// actions: start | continue | turn | end | save | discard | notes | list | delete | load | assess | voices | setVoice | speak
+// actions: start | continue | turn | pauseTime | end | save | discard | notes | list | delete | load | assess | voices | setVoice | speak
 const sql = require('mssql');
 const https = require('https');
 
@@ -107,6 +107,30 @@ async function loadFindings(pool, sessionID) {
   const r = await pool.request().input('S', sql.Int, sessionID)
     .query(`SELECT * FROM LangFinding WHERE LangSessionID = @S ORDER BY LangFindingID`);
   return r.recordset;
+}
+
+// A conversation and its reviews form a family. The root is the original conversation.
+function rootID(s) { return s.SessionType === 'review' && s.ParentSessionID ? s.ParentSessionID : s.LangSessionID; }
+
+// Unresolved corrections, better phrasings and gaps from a conversation and all its reviews
+async function familyOpenFindings(pool, root) {
+  const r = await pool.request().input('R', sql.Int, root)
+    .query(`SELECT f.* FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID
+            WHERE (x.LangSessionID = @R OR (x.ParentSessionID = @R AND x.SessionType = 'review'))
+              AND f.Voided = 0 AND f.Resolved = 0 AND f.FindingType IN ('error', 'improvement', 'gap')
+            ORDER BY f.LangFindingID`);
+  return r.recordset;
+}
+
+function findingLine(e) {
+  return `- #${e.LangFindingID} [${e.FindingType}/${e.Category}] "${e.Original}" -> "${e.Corrected}" (${e.Explanation || ''})`;
+}
+
+// Tutor reply metadata stored with the turn. Highlight markers (**word**) never reach the spoken text.
+function storedMeta(s, out, meta) {
+  const valid = new Set(parseJson(s.WordsJson, []).map(w => w.id));
+  const myWords = [...new Set((out.my_words_in_reply || []).filter(id => valid.has(id)))];
+  return JSON.stringify({ speaker: meta.speaker, spoken: meta.spoken, myWords });
 }
 
 // Messages for the chat screen ('resume' turns are internal markers and are not shown).
@@ -223,7 +247,7 @@ function aiTurnMeta(s, out, aiType) {
   if (!speaker || speaker.toLowerCase() === String(s.AIName || '').toLowerCase()) speaker = s.AIName;
   else speaker = speaker.charAt(0).toUpperCase() + speaker.slice(1);
   const voiced = !['correction', 'aside', 'warmup'].includes(aiType);
-  const spoken = voiced ? (String(out.spoken || '').trim() || String(out.reply || '').trim()) : '';
+  const spoken = voiced ? (String(out.spoken || '').trim() || String(out.reply || '').trim()).replace(/\*\*/g, '') : '';
   return { speaker, spoken, gender: out.speaker_gender || '' };
 }
 
@@ -252,7 +276,7 @@ async function setVoice(pool, b) {
 // Text to speech via Azure AI Speech. Returns base64 MP3.
 function speak(b) {
   const voice = String(b.voiceCode || '');
-  const text = String(b.text || '').trim().slice(0, 1500);
+  const text = String(b.text || '').replace(/\*\*/g, '').trim().slice(0, 1500);
   if (!/^[a-z]{2}-[A-Z]{2}-[A-Za-z]+Neural$/.test(voice)) return Promise.reject(new Error('Invalid voice'));
   if (!text) return Promise.reject(new Error('Nothing to say'));
   const key = process.env.SPEECH_KEY, region = process.env.SPEECH_REGION;
@@ -314,8 +338,11 @@ CHARACTERS: You are mainly ${name}. If the scene naturally brings in another cha
 SPOKEN: The app reads the in-character Spanish dialogue aloud. Put exactly that dialogue in spoken (no English, no corrections, no notes). For corrections, asides and warm-up items, spoken is "".
 ${s.FocusGrammar ? `GRAMMAR FOCUS: ${s.FocusGrammar}. This is an emphasis, not a restriction: Noel may use any tense or mood. Steer the conversation so he gets plenty of chances to use the focus grammar, and set is_focus=true on findings about it.` : 'No specific grammar focus.'}
 
-NOEL'S WORDS (weave these in naturally, favour TROUBLE WORDs; report each one Noel uses in words_used with its id):
+NOEL'S WORDS (his own study list; favour TROUBLE WORDs):
 ${wordLines || '  (none)'}
+${wordLines ? `- Sprinkle these into YOUR replies: in most in-character replies use one (occasionally two) where it fits the scene naturally, and try to work through most of the list over the session. Never force a word that doesn't fit, and don't quiz him on the words themselves.
+- Wrap each of these words you use in your reply in double asterisks, e.g. **mochila** (an inflected form counts, e.g. **caminamos** for caminar), and list their ids in my_words_in_reply. Never put asterisks in spoken.
+- Steer the scene so Noel has reasons to use them too; report each one Noel uses in words_used with its id.` : ''}
 
 ${warmSection}
 
@@ -352,7 +379,8 @@ const RESPOND_TOOL = {
       reply: { type: 'string', description: 'The message shown to Noel in the chat (without your name in front).' },
       speaker: { type: 'string', description: 'First name of the character speaking in this reply.' },
       speaker_gender: { type: 'string', enum: ['F', 'M'] },
-      spoken: { type: 'string', description: 'Only the in-character Spanish dialogue from the reply, to be read aloud. Empty for corrections, asides and warm-up items.' },
+      spoken: { type: 'string', description: 'Only the in-character Spanish dialogue from the reply, to be read aloud (no asterisks). Empty for corrections, asides and warm-up items.' },
+      my_words_in_reply: { type: 'array', items: { type: 'integer' }, description: 'Ids of Noel\'s words you used (and wrapped in **) in this reply.' },
       ask_retry: { type: 'boolean' },
       findings: {
         type: 'array',
@@ -427,7 +455,8 @@ const PREPARE_TOOL = (maxItems) => ({
         type: 'array', maxItems,
         items: { type: 'object', properties: {
           prompt: { type: 'string', description: 'Short instruction to Noel: the English to say, plus optional guidance on context or register only, e.g. "Say: If I had time, I would go." or "Using the formal usted form, ask the guide where the bathroom is." Never include the answer, part of it, a hint about the mistake (accents, spelling, endings, word choice), or what he wrote before.' },
-          target: { type: 'string', description: 'The correct Spanish answer.' } }, required: ['prompt', 'target'] }
+          target: { type: 'string', description: 'The correct Spanish answer.' },
+          finding_ids: { type: 'array', items: { type: 'integer' }, description: 'The #ids of the listed mistakes this item drills.' } }, required: ['prompt', 'target'] }
       }
     },
     required: ['ai_name', 'ai_role', 'focus_grammar', 'warmup']
@@ -442,15 +471,16 @@ async function startSession(pool, b) {
   const level = clampInt(b.level, 1, 10, 5);
   const minutes = clampInt(b.minutes, 1, 120, 15);
   const includeSpain = !!b.includeSpain;
-  const reviewOf = b.reviewOf ? await loadSession(pool, parseInt(b.reviewOf), userID) : null;
+  let reviewOf = b.reviewOf ? await loadSession(pool, parseInt(b.reviewOf), userID) : null;
+  if (reviewOf && rootID(reviewOf) !== reviewOf.LangSessionID) reviewOf = await loadSession(pool, rootID(reviewOf), userID);   // a review of a review reviews the original conversation
   const userSetting = String(b.setting || '').trim();
 
   const words = await pickWords(pool, userID, languageID, deckID, useWords);
   let setting, prepareMsg, maxItems;
 
   if (reviewOf) {
-    const pf = (await loadFindings(pool, reviewOf.LangSessionID))
-      .filter(f => !f.Voided && ['error', 'improvement', 'gap'].includes(f.FindingType));
+    const pf = await familyOpenFindings(pool, reviewOf.LangSessionID);
+    if (!pf.length) throw new Error(`Nothing left to review in "${reviewOf.Title || 'this conversation'}". Every item has been resolved.`);
     setting = `Review of an earlier conversation ("${reviewOf.Title || reviewOf.AIRole || 'conversation'}"). Original setting: ${reviewOf.Setting}${userSetting ? `\nExtra instructions from Noel: ${userSetting}` : ''}`;
     maxItems = 8;
     prepareMsg =
@@ -458,13 +488,13 @@ async function startSession(pool, b) {
 Original setting: """${reviewOf.Setting}"""
 ${userSetting ? `Extra instructions from Noel: """${userSetting}"""\n` : ''}Level: ${level}/10.
 Suggested tutor name: ${reviewOf.AIName || '(none)'}
-Corrections, better phrasings and gaps from that conversation (pick up to 8 of the most important as review items, covering different problems; if fewer exist, use what there is):
-${pf.map(e => `- [${e.FindingType}/${e.Category}] "${e.Original}" -> "${e.Corrected}" (${e.Explanation || ''})`).join('\n') || '(none - build items from the key vocabulary of the original setting instead)'}`;
+Still-open corrections, better phrasings and gaps from that conversation and its earlier reviews (pick up to 8 of the most important as review items, covering different problems; if fewer exist, use what there is; one item may cover duplicates). For each item, list the #ids it drills in finding_ids:
+${pf.map(findingLine).join('\n')}`;
   } else if (b.personalReview) {
     // Personal Review: drill recent mistakes from all conversations, then a short conversation that reuses them
     const recent = async days => (await pool.request().input('U', sql.Int, userID).input('D', sql.Int, days)
-      .query(`SELECT TOP 20 FindingType, Category, Original, Corrected, Explanation FROM LangFinding
-              WHERE UserID = @U AND FindingType IN ('error', 'gap') AND Voided = 0
+      .query(`SELECT TOP 20 LangFindingID, FindingType, Category, Original, Corrected, Explanation FROM LangFinding
+              WHERE UserID = @U AND FindingType IN ('error', 'gap') AND Voided = 0 AND Resolved = 0
                 AND (@D IS NULL OR CreatedDate >= DATEADD(day, -@D, GETDATE()))
               ORDER BY ISNULL(Severity, 1) DESC, CreatedDate DESC`)).recordset;
     let pf = await recent(30);
@@ -475,8 +505,8 @@ ${pf.map(e => `- [${e.FindingType}/${e.Category}] "${e.Original}" -> "${e.Correc
     prepareMsg =
 `This is a PERSONAL REVIEW session: drill Noel's recent mistakes from all his conversations.
 ${userSetting ? `Setting for the short conversation after the review items: """${userSetting}"""\n` : ''}Level: ${level}/10.
-Recent mistakes (pick up to 8 of the most instructive as review items, covering different problems; skip duplicates):
-${pf.map(e => `- [${e.FindingType}/${e.Category}] "${e.Original}" -> "${e.Corrected}" (${e.Explanation || ''})`).join('\n')}`;
+Recent mistakes (pick up to 8 of the most instructive as review items, covering different problems; one item may cover duplicates). For each item, list the #ids it drills in finding_ids:
+${pf.map(findingLine).join('\n')}`;
   } else {
     // New conversation: no warm-up (that's what Personal Review is for). Weak categories may suggest a focus.
     setting = userSetting || 'Free conversation about everyday life.';
@@ -539,7 +569,7 @@ Weakest categories recently: ${cr.recordset.map(r => r.Category).join(', ') || '
     .input('S', sql.Int, session.LangSessionID)
     .input('Type', sql.NVarChar(20), openType)
     .input('C', sql.NVarChar(sql.MAX), open.reply)
-    .input('M', sql.NVarChar(sql.MAX), JSON.stringify({ speaker: openMeta.speaker, spoken: openMeta.spoken }))
+    .input('M', sql.NVarChar(sql.MAX), storedMeta(session, open, openMeta))
     .query(`INSERT INTO LangTurn (LangSessionID, TurnNumber, Role, TurnType, Content, MetaJson) VALUES (@S, 1, 'A', @Type, @C, @M)`);
 
   return {
@@ -582,7 +612,7 @@ async function continueSession(pool, b) {
   await pool.request()
     .input('S', sql.Int, s.LangSessionID).input('N', sql.Int, lastNum + 2).input('C', sql.NVarChar(sql.MAX), out.reply)
     .input('Type', sql.NVarChar(20), outType)
-    .input('M', sql.NVarChar(sql.MAX), JSON.stringify({ speaker: meta.speaker, spoken: meta.spoken }))
+    .input('M', sql.NVarChar(sql.MAX), storedMeta(s2, out, meta))
     .query(`INSERT INTO LangTurn (LangSessionID, TurnNumber, Role, TurnType, Content, MetaJson) VALUES (@S, @N, 'A', @Type, @C, @M)`);
 
   const turns2 = await loadTurns(pool, s.LangSessionID);
@@ -685,7 +715,7 @@ async function takeTurn(pool, b) {
     await new sql.Request(tx)
       .input('S', sql.Int, s.LangSessionID).input('N', sql.Int, nextNum + 1)
       .input('Type', sql.NVarChar(20), aiType).input('C', sql.NVarChar(sql.MAX), out.reply)
-      .input('M', sql.NVarChar(sql.MAX), JSON.stringify({ speaker: aiMeta.speaker, spoken: aiMeta.spoken }))
+      .input('M', sql.NVarChar(sql.MAX), storedMeta(s, out, aiMeta))
       .query(`INSERT INTO LangTurn (LangSessionID, TurnNumber, Role, TurnType, Content, MetaJson) VALUES (@S, @N, 'A', @Type, @C, @M)`);
 
     await tx.commit();
@@ -701,6 +731,17 @@ async function takeTurn(pool, b) {
     disputed: out.disputed_findings || [],
     minutesLeft: Math.max(0, minutesLeft)
   };
+}
+
+// Resume after a pause: the paused time doesn't count against the session's minutes
+async function pauseTime(pool, b) {
+  const s = await loadSession(pool, parseInt(b.sessionID), parseInt(b.userID));
+  const secs = clampInt(b.seconds, 0, 6 * 3600, 0);
+  if (secs && s.Status === 'Active') {
+    await pool.request().input('S', sql.Int, s.LangSessionID).input('P', sql.Int, secs)
+      .query(`UPDATE LangSession SET SegmentStart = DATEADD(second, @P, ISNULL(SegmentStart, StartedDate)) WHERE LangSessionID = @S`);
+  }
+  return { success: true };
 }
 
 async function buildSummary(pool, s) {
@@ -765,10 +806,69 @@ async function endSession(pool, b) {
   await pool.request().input('S', sql.Int, s.LangSessionID)
     .query(`UPDATE LangSession SET Status = 'Completed', EndedDate = GETDATE() WHERE LangSessionID = @S`);
   const summary = await buildSummary(pool, s);
+  try { summary.resolved = await resolveItems(pool, s); } catch (e) { summary.resolved = 0; }   // never block End on this
   await pool.request().input('S', sql.Int, s.LangSessionID).input('J', sql.NVarChar(sql.MAX), JSON.stringify(summary))
     .input('Score', sql.TinyInt, summary.score)
     .query(`UPDATE LangSession SET SummaryJson = @J, Score = @Score, StudyNotes = NULL, SuggestedLevel = NULL WHERE LangSessionID = @S`);
   return { summary };
+}
+
+// Marks earlier open items as resolved when Noel got them right in this sitting:
+// - a review of a conversation: open items from that conversation and its reviews
+// - a Personal Review: the items it drilled (from any conversation)
+// - a continued conversation: open items from before this sitting
+// Notes of the affected conversations are cleared so they are rewritten without the resolved items.
+async function resolveItems(pool, s) {
+  const turns = await loadTurns(pool, s.LangSessionID);
+  const resumeAt = s.ResumeTurnNumber || 0;
+  const turnNum = {};
+  turns.forEach(t => { turnNum[t.LangTurnID] = t.TurnNumber; });
+  const isThisSitting = f => f.LangSessionID === s.LangSessionID && turnNum[f.LangTurnID] > resumeAt;
+  const warm = parseJson(s.WarmupJson, []);
+
+  let candidates;
+  if (s.SessionType === 'review' && !s.ParentSessionID) {
+    const ids = [...new Set(warm.flatMap(w => w.finding_ids || []).map(Number).filter(n => n > 0))];
+    if (!ids.length) return 0;
+    candidates = (await pool.request().input('U', sql.Int, s.UserID)
+      .query(`SELECT * FROM LangFinding WHERE UserID = @U AND Voided = 0 AND Resolved = 0 AND LangFindingID IN (${ids.join(',')})`)).recordset;
+  } else {
+    candidates = await familyOpenFindings(pool, rootID(s));
+  }
+  candidates = candidates.filter(f => !isThisSitting(f));
+  if (!candidates.length) return 0;
+
+  const sitting = turns.filter(t => t.TurnNumber > resumeAt && t.TurnType !== 'resume');
+  if (!sitting.some(t => t.Role === 'U')) return 0;
+  const fb = {};
+  (await loadFindings(pool, s.LangSessionID)).filter(f => !f.Voided && isThisSitting(f))
+    .forEach(f => { (fb[f.LangTurnID] = fb[f.LangTurnID] || []).push(`${f.FindingType}: "${f.Original}" -> "${f.Corrected}"`); });
+  const transcript = sitting.map(t => `${t.Role === 'U' ? 'NOEL' : 'TUTOR'} (${t.TurnType}): ${t.Content}${fb[t.LangTurnID] ? `\n   [feedback: ${fb[t.LangTurnID].join('; ')}]` : ''}`).join('\n');
+
+  const out = await callTool(
+    'You track which of a Spanish learner\'s earlier mistakes he has now mastered. Be strict.',
+    [{ role: 'user', content:
+`Open items (earlier mistakes, not yet resolved):
+${candidates.map(findingLine).join('\n')}
+${warm.length ? `\nReview items given this sitting:\n${warm.map((w, i) => `${i + 1}. ${w.prompt} (target: ${w.target}; drills ${(w.finding_ids || []).map(id => '#' + id).join(', ') || '?'})`).join('\n')}\n` : ''}
+Transcript of this sitting (feedback on Noel's messages in brackets):
+${transcript}
+
+Which open items has Noel RESOLVED? Resolve an item only if, in this sitting, Noel himself produced the corrected form or correctly applied the same rule: on his FIRST attempt at a review item for it, or unprompted in the conversation. Do not resolve an item if he needed a retry or a hint for it, made the same mistake again anywhere in this sitting, or it simply didn't come up. Items that are duplicates of a resolved problem are resolved too.` }],
+    { name: 'resolve_items', description: 'Return the resolved item ids.',
+      input_schema: { type: 'object', properties: { resolved_ids: { type: 'array', items: { type: 'integer' } } }, required: ['resolved_ids'] } }, 1000);
+
+  const valid = new Set(candidates.map(f => f.LangFindingID));
+  const ids = [...new Set((out.resolved_ids || []).map(Number).filter(id => valid.has(id)))];
+  if (!ids.length) return 0;
+  const list = ids.join(',');
+  await pool.request().input('S', sql.Int, s.LangSessionID).input('U', sql.Int, s.UserID)
+    .query(`UPDATE LangFinding SET Resolved = 1, ResolvedDate = GETDATE(), ResolvedBySessionID = @S
+            WHERE UserID = @U AND Resolved = 0 AND LangFindingID IN (${list});
+            UPDATE LangSession SET StudyNotes = NULL, SuggestedLevel = NULL
+            WHERE LangSessionID IN (SELECT x.LangSessionID FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID WHERE f.LangFindingID IN (${list}))
+               OR LangSessionID IN (SELECT x.ParentSessionID FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID WHERE f.LangFindingID IN (${list}) AND x.SessionType = 'review');`);
+  return ids.length;
 }
 
 // Save & Close: add to (or refresh in) the saved list.
@@ -780,7 +880,7 @@ async function saveSession(pool, b) {
       const p = await pool.request().input('P', sql.Int, s.ParentSessionID).query(`SELECT Title FROM LangSession WHERE LangSessionID = @P`);
       title = `Review: ${(p.recordset[0] && p.recordset[0].Title) || 'conversation'}`;
     } else if (s.SessionType === 'review' && /^Personal review/.test(s.Setting || '')) {
-      title = `Personal Review ${new Date(s.StartedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
+      title = `Personal Review ${new Date(s.StartedDate).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' })}`;
     } else {
       const turns = await loadTurns(pool, s.LangSessionID);
       const opening = turns.slice(0, 8).map(t => `${t.Role === 'U' ? 'NOEL' : 'TUTOR'}: ${t.Content}`).join('\n');
@@ -795,6 +895,10 @@ async function saveSession(pool, b) {
   }
   await pool.request().input('S', sql.Int, s.LangSessionID).input('T', sql.NVarChar(200), title.slice(0, 200))
     .query(`UPDATE LangSession SET Title = @T, IsSaved = 1, SavedDate = GETDATE() WHERE LangSessionID = @S`);
+  if (s.SessionType === 'review' && s.ParentSessionID) {
+    await pool.request().input('S', sql.Int, s.LangSessionID).input('P', sql.Int, s.ParentSessionID)
+      .query(`UPDATE LangSession SET IsSaved = 0 WHERE ParentSessionID = @P AND SessionType = 'review' AND IsSaved = 1 AND LangSessionID <> @S`);
+  }
   return { title };
 }
 
@@ -819,6 +923,14 @@ async function discardSession(pool, b) {
                   WHERE UserID = @U AND UserLanguageWordsID = @W`);
       }
     }
+    await new sql.Request(tx).input('S', sql.Int, s.LangSessionID).input('Seg', sql.DateTime, deleteAll ? null : (s.SegmentStart || null))
+      .query(`UPDATE LangSession SET StudyNotes = NULL, SuggestedLevel = NULL
+              WHERE LangSessionID IN (SELECT x.LangSessionID FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID
+                                      WHERE f.ResolvedBySessionID = @S AND (@Seg IS NULL OR f.ResolvedDate >= @Seg))
+                 OR LangSessionID IN (SELECT x.ParentSessionID FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID
+                                      WHERE f.ResolvedBySessionID = @S AND (@Seg IS NULL OR f.ResolvedDate >= @Seg) AND x.SessionType = 'review');
+              UPDATE LangFinding SET Resolved = 0, ResolvedDate = NULL, ResolvedBySessionID = NULL
+              WHERE ResolvedBySessionID = @S AND (@Seg IS NULL OR ResolvedDate >= @Seg);`);
     await new sql.Request(tx).input('S', sql.Int, s.LangSessionID).input('K', sql.Int, keepUpTo)
       .query(`DELETE FROM LangFinding WHERE LangSessionID = @S AND LangTurnID IN (SELECT LangTurnID FROM LangTurn WHERE LangSessionID = @S AND TurnNumber > @K);
               DELETE FROM LangTurn WHERE LangSessionID = @S AND TurnNumber > @K;`);
@@ -851,8 +963,13 @@ async function listSessions(pool, b) {
   const r = await pool.request().input('U', sql.Int, parseInt(b.userID)).input('L', sql.Int, parseInt(b.languageID) || 1)
     .query(`SELECT LangSessionID AS id, Title AS title, ISNULL(SavedDate, StartedDate) AS date, Score AS score,
                    TRY_CAST(JSON_VALUE(SummaryJson, '$.minutes') AS int) AS actualMinutes,
-                   Level AS level, DurationMinutes AS minutes, DeckID AS deckID, UseMyWords AS useWords, IncludeSpainNotes AS spain, SessionType AS type
-            FROM LangSession WHERE UserID = @U AND LanguageID = @L AND IsSaved = 1
+                   Level AS level, DurationMinutes AS minutes, DeckID AS deckID, UseMyWords AS useWords, IncludeSpainNotes AS spain, SessionType AS type,
+                   (SELECT COUNT(*) FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID
+                    WHERE (x.LangSessionID = r.R OR (x.ParentSessionID = r.R AND x.SessionType = 'review'))
+                      AND f.Voided = 0 AND f.Resolved = 0 AND f.FindingType IN ('error', 'improvement', 'gap')) AS openItems
+            FROM LangSession s
+            CROSS APPLY (SELECT CASE WHEN s.SessionType = 'review' AND s.ParentSessionID IS NOT NULL THEN s.ParentSessionID ELSE s.LangSessionID END AS R) r
+            WHERE UserID = @U AND LanguageID = @L AND IsSaved = 1
             ORDER BY ISNULL(SavedDate, StartedDate) DESC`);
   return { sessions: r.recordset };
 }
@@ -881,30 +998,42 @@ async function loadConversation(pool, b) {
 
 // "My Words used" section: which of Noel's words he used in this conversation (✗ = used incorrectly at least once)
 async function myWordsSection(pool, s) {
+  if (s.UseMyWords === false) return '\n\n## My Words\n- My Words were turned off for this conversation.';
   const turns = await loadTurns(pool, s.LangSessionID);
-  const uses = {};
-  turns.filter(t => t.Role === 'U').forEach(t => (parseJson(t.MetaJson, {}).wordsUsed || []).forEach(w => {
-    uses[w.id] = uses[w.id] || { ok: 0, bad: 0 };
-    if (w.ok) uses[w.id].ok++; else uses[w.id].bad++;
-  }));
-  const ids = Object.keys(uses).map(Number).filter(n => !isNaN(n));
-  if (!ids.length) return '\n\n## My Words used\n- None of your words were used in this session.';
+  const uses = {}, heard = new Set();
+  turns.forEach(t => {
+    const m = parseJson(t.MetaJson, {});
+    if (t.Role === 'U') (m.wordsUsed || []).forEach(w => {
+      uses[w.id] = uses[w.id] || { ok: 0, bad: 0 };
+      if (w.ok) uses[w.id].ok++; else uses[w.id].bad++;
+    });
+    else (m.myWords || []).forEach(id => heard.add(id));
+  });
+  const ids = [...new Set([...Object.keys(uses).map(Number), ...heard])].filter(n => n > 0);
+  if (!ids.length) return '\n\n## My Words\n- None of your words came up in this session.';
   const r = await pool.request().input('U', sql.Int, s.UserID)
     .query(`SELECT UserLanguageWordsID, WordsName, WordsTranslation FROM UserLanguageWords
             WHERE UserID = @U AND UserLanguageWordsID IN (${ids.join(',')}) ORDER BY WordsName`);
-  const lines = r.recordset.map(w => {
-    const u = uses[w.UserLanguageWordsID];
-    return `- ${u.bad ? '✗ ' : ''}**${w.WordsName}**${w.WordsTranslation ? ' - ' + w.WordsTranslation : ''}`;
-  });
-  const anyBad = r.recordset.some(w => uses[w.UserLanguageWordsID].bad);
-  return '\n\n## My Words used\n' + lines.join('\n') + (anyBad ? '\n✗ = used incorrectly at least once' : '');
+  const line = (w, mark) => `- ${mark}**${w.WordsName}**${w.WordsTranslation ? ' - ' + w.WordsTranslation : ''}`;
+  const used = r.recordset.filter(w => uses[w.UserLanguageWordsID]);
+  const onlyHeard = r.recordset.filter(w => !uses[w.UserLanguageWordsID] && heard.has(w.UserLanguageWordsID));
+  const anyBad = used.some(w => uses[w.UserLanguageWordsID].bad);
+  let md = '\n\n## My Words you used\n' + (used.length ? used.map(w => line(w, uses[w.UserLanguageWordsID].bad ? '✗ ' : '')).join('\n') + (anyBad ? '\n✗ = used incorrectly at least once' : '') : '- None this time.');
+  if (onlyHeard.length) md += '\n\n## My Words you heard\n' + onlyHeard.map(w => line(w, '')).join('\n');
+  return md;
 }
 
 async function studyNotes(pool, b) {
   const s = await loadSession(pool, parseInt(b.sessionID), parseInt(b.userID));
   if (s.StudyNotes && !b.regenerate) return { notes: s.StudyNotes + await myWordsSection(pool, s), suggestedLevel: s.SuggestedLevel };
   const turns = (await loadTurns(pool, s.LangSessionID)).filter(t => t.TurnType !== 'resume');
-  const findings = await loadFindings(pool, s.LangSessionID);
+  const own = await loadFindings(pool, s.LangSessionID);
+  // Notes cover only what is still open. A conversation's notes also carry open items from its reviews.
+  const findings = (s.SessionType === 'review' ? own.filter(f => !f.Resolved) : await familyOpenFindings(pool, s.LangSessionID));
+  const resolvedCount = (s.SessionType === 'review' ? own : await pool.request().input('R', sql.Int, s.LangSessionID)
+    .query(`SELECT f.Resolved FROM LangFinding f JOIN LangSession x ON x.LangSessionID = f.LangSessionID
+            WHERE (x.LangSessionID = @R OR (x.ParentSessionID = @R AND x.SessionType = 'review')) AND f.Voided = 0`).then(r => r.recordset))
+    .filter(f => f.Resolved).length;
   const summary = parseJson(s.SummaryJson, null) || await buildSummary(pool, s);
   const name = s.AIName || 'TUTOR';
 
@@ -920,7 +1049,7 @@ async function studyNotes(pool, b) {
     return line;
   }).join('\n');
   const fbLines = findings.filter(f => !f.Voided && f.FindingType !== 'strength').map(f =>
-    `- ${f.FindingType}/${f.Category}${f.IsFocus ? ' [focus]' : ''}${continued && turnNum[f.LangTurnID] > resumeAt ? ' [latest sitting]' : ''}: "${f.Original}" -> "${f.Corrected}" - ${f.Explanation || ''}${f.SpainNote ? ' | Spain: ' + f.SpainNote : ''}`).join('\n');
+    `- ${f.FindingType}/${f.Category}${f.IsFocus ? ' [focus]' : ''}${continued && turnNum[f.LangTurnID] > resumeAt ? ' [latest sitting]' : ''}${f.LangSessionID !== s.LangSessionID ? ' [from a review]' : ''}: "${f.Original}" -> "${f.Corrected}" - ${f.Explanation || ''}${f.SpainNote ? ' | Spain: ' + f.SpainNote : ''}`).join('\n');
 
   const out = await callTool(
     'You write concise, practical study notes for an adult learner of conversational Spanish after a practice session. Write in English with Spanish examples. Use markdown: ## headings and - bullets, **bold** for key Spanish. No filler and no praise.',
@@ -929,8 +1058,8 @@ async function studyNotes(pool, b) {
 
 Stats: ${JSON.stringify(summary)}
 
-Feedback recorded:
-${fbLines || '(none)'}
+Open items (feedback not yet resolved; ${resolvedCount} earlier item(s) have been resolved in reviews or later sittings and must NOT appear in the notes, even though they are visible in the transcript):
+${fbLines || '(none - everything has been resolved)'}
 
 Transcript:
 ${transcript}
@@ -938,10 +1067,10 @@ ${transcript}
 BE CONCISE. Short lines, no repetition, no "Noel:" labels, no restating the same rule in different words.
 
 Write study notes with these sections, in this order:
-${continued ? '## This sitting - 2-4 bullets on the LATEST SITTING only: new problems, and earlier problems he now gets right or still gets wrong.\n' : ''}## Main errors and fixes - one bullet per error pattern, most important first${continued ? ' (include the whole conversation, latest sitting first)' : ''}. Format each one exactly like this:
-- "what he wrote" → **corrected Spanish**
+${continued ? '## This sitting - 2-4 bullets on the LATEST SITTING only: new problems, and earlier problems he now gets right or still gets wrong.\n' : ''}## Main errors and fixes - one bullet per OPEN item pattern (from the open items list only), most important first${continued ? ' (latest sitting first)' : ''}. Format each one exactly like this, the correct Spanish first in bold, then what he wrote in square brackets:
+- **corrected Spanish** [what he wrote]
   - the rule in one short line, with an example only if it adds something
-Use at most two indented sub-bullets per error. Add "(focus)" after the corrected Spanish if it is focus grammar.
+Use at most two indented sub-bullets per error. Add "(focus)" after the bracket if it is focus grammar. If there are no open items, this section is the single line "- Nothing left to review."${resolvedCount ? ` End the section with the line "- ${resolvedCount} earlier item(s) resolved."` : ''}
 ## Phrases worth keeping - at most 6. Each as a bullet "- **Spanish phrase**", followed on the next line by the English translation indented with two spaces. Leave a blank line between phrases.
 ## Vocabulary - at most 12 key words used by either Noel or the tutor, one bullet each: "- **word** - English meaning". Put ⚠ at the start of any word Noel did not understand (he asked about it, misused it, or it had to be explained). End the section with the line "⚠ = not understood" if any are marked.
 ${s.IncludeSpainNotes ? '## Spain vs Latin America - only if relevant, at most 3 bullets.\n' : ''}## Practice - 3-4 sentences to translate into Spanish, with answers at the end.
@@ -1058,6 +1187,7 @@ module.exports = async function (context, req) {
       case 'start': result = await startSession(pool, b); break;
       case 'continue': result = await continueSession(pool, b); break;
       case 'turn': result = await takeTurn(pool, b); break;
+      case 'pauseTime': result = await pauseTime(pool, b); break;
       case 'end': result = await endSession(pool, b); break;
       case 'save': result = await saveSession(pool, b); break;
       case 'discard': result = await discardSession(pool, b); break;
